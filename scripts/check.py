@@ -7,7 +7,7 @@ replays every scenario on every device, and sends back a picture after every ste
 It holds no secret. Every call to Tapnova carries the identity token GitHub signs for this job (OIDC), which names this
 repository, this workflow file and this run; Tapnova checks it against the run it sent here.
 """
-import base64, json, os, re, subprocess, sys, time, traceback, urllib.error, urllib.request
+import base64, json, os, re, signal, subprocess, sys, time, traceback, urllib.error, urllib.request
 
 RUN = os.environ.get("TAPNOVA_RUN", "")
 API = os.environ.get("TAPNOVA_API", "").rstrip("/")
@@ -59,7 +59,11 @@ def call(path, body=None, tries=3):
                                      headers={"Authorization": "Bearer " + identity(), "Content-Type": "application/json", "User-Agent": "tapnova-ios-runner"})
         try:
             with urllib.request.urlopen(req, timeout=90) as r:
-                return r.status, json.load(r)
+                text = r.read().decode("utf-8", "replace")
+                try:
+                    return r.status, json.loads(text)
+                except Exception:  # an answer that is not Tapnova's (a proxy's page)
+                    return 502, {"message": "not Tapnova's answer: " + text[:200]}
         except urllib.error.HTTPError as e:
             text = e.read().decode("utf-8", "replace")
             try:
@@ -276,6 +280,34 @@ class Frames:
         return self.n - 1
 
 
+class Film:
+    """The screen of one device recorded for the whole of its scenarios, then sent straight to Tapnova's storage."""
+
+    def __init__(self, udid, device):
+        self.device, self.path = device, os.path.join(SHOTS, device + ".mp4")
+        self.proc = subprocess.Popen(["xcrun", "simctl", "io", udid, "recordVideo", "--codec", "h264", "--force", self.path],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def send(self):
+        """True when the film is stored."""
+        try:
+            self.proc.send_signal(signal.SIGINT)
+            self.proc.wait(timeout=60)
+            size = os.path.getsize(self.path)
+            if size <= 0 or size > 40 * 1024 * 1024:
+                return False
+            code, out = call("/video", {"device": self.device, "size": size})
+            if code != 200:
+                return False
+            with open(self.path, "rb") as f:
+                req = urllib.request.Request(out["url"], data=f.read(), method="PUT", headers={"Content-Type": "video/mp4"})
+            with urllib.request.urlopen(req, timeout=300) as r:
+                return r.status < 300
+        except Exception as e:
+            log("the film was not stored:", e)
+            return False
+
+
 def build(work):
     os.makedirs(APP_DIR, exist_ok=True)
     for rel, text in work["files"].items():
@@ -311,8 +343,9 @@ def write(rel, data):
         f.write(data)
 
 
-def run_device(dev, app, bundle, scenarios, frames):
+def run_device(dev, app, bundle, scenarios, frames, videos):
     out = {"key": dev["key"], "label": dev["label"], "passed": False, "scenarios": []}
+    film = None
     sim = pick_simulator(dev["simulator"])
     if not sim:
         out["problem"] = "this machine has no such simulator"
@@ -329,6 +362,7 @@ def run_device(dev, app, bundle, scenarios, frames):
             sh(["xcrun", "simctl", "ui", udid, "appearance", "dark"], timeout=240)
         if dev.get("text_size"):
             sh(["xcrun", "simctl", "ui", udid, "content_size", dev["text_size"]], timeout=120)
+        film = Film(udid, dev["key"])
         launch = ["xcrun", "simctl", "launch", udid, bundle]
         if dev.get("locale"):
             launch += ["-AppleLanguages", "(%s)" % dev["locale"], "-AppleLocale", dev["locale"]]
@@ -365,6 +399,8 @@ def run_device(dev, app, bundle, scenarios, frames):
         out["passed"] = all_ok
         return out, False
     finally:
+        if film and film.send():
+            videos.append(dev["key"])
         sh(["xcrun", "simctl", "shutdown", udid], timeout=120)
 
 
@@ -375,7 +411,7 @@ def main():
         sys.exit("Tapnova did not give this job the run (%s): %s" % (code, work.get("message")))
     log("run", RUN, "app", work.get("app"), "devices", [d["key"] for d in work["devices"]], "scenarios", [s["name"] for s in work["scenarios"]])
     frames = Frames(int(work.get("max_frames", 120)))
-    result = {"devices": [], "frames": frames.list}
+    result = {"devices": [], "frames": frames.list, "videos": []}
     try:
         if not work["scenarios"]:
             raise Fault("the project has no saved scenario to replay", platform=False)
@@ -385,7 +421,7 @@ def main():
             raise Fault("the screen reader could not be installed on the machine: " + out[-300:], platform=True)
         ours = 0
         for dev in work["devices"]:
-            d, platform_fault = run_device(dev, app, bundle, work["scenarios"], frames)
+            d, platform_fault = run_device(dev, app, bundle, work["scenarios"], frames, result["videos"])
             ours += platform_fault
             result["devices"].append(d)
         if ours and ours == len(result["devices"]):
