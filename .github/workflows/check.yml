@@ -1,0 +1,31 @@
+# The Tapnova iOS check: a Flutter app replayed on a real iOS Simulator. Started by Tapnova (workflow_dispatch), never by hand.
+# It holds no secret: the job proves who it is to Tapnova with the identity token GitHub signs for it (id-token: write).
+name: Tapnova iOS check
+run-name: tapnova ${{ inputs.run }}
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: The run's id at Tapnova
+        required: true
+      api:
+        description: Where Tapnova is
+        required: true
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  check:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Check
+        env:
+          TAPNOVA_RUN: ${{ inputs.run }}
+          TAPNOVA_API: ${{ inputs.api }}
+        run: python3 scripts/check.py
