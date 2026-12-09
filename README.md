@@ -1,10 +1,8 @@
-# tapnova-ios-runner
+# Tapnova iOS runner
 
-Runs a Flutter app on a real iOS Simulator on a GitHub macOS runner and replays a saved test on it.
+This repository runs your Tapnova app's saved test scenarios on a real iOS Simulator, on GitHub's macOS machines, when you ask Tapnova to test on iPhone.
 
-For now this holds only the measurement spike (`.github/workflows/spike.yml`, run by hand from the Actions tab): it builds the
-sample app in `sample/` for the simulator, sets dark mode, large text and Arabic, reads the screen and taps by element name, and
-writes how long each part took to the run's summary.
-
-The replay approach follows ideas of [mobile-agent-testers](https://github.com/pierridotite/mobile-agent-testers) (MIT); taps and
-screen reading use [AXe](https://github.com/cameroncooke/AXe).
+- Tapnova starts the workflow; do not start it by hand.
+- It holds no secret: the job proves who it is to Tapnova with the identity token GitHub signs for it.
+- Tapnova keeps the two files here up to date. Changes you make to them are replaced.
+- It uses this account's GitHub Actions minutes (free and unlimited when the repository is public; macOS minutes count ten times in a private one).
