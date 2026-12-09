@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""The Tapnova iOS check, on a GitHub macOS runner. Python 3 standard library only.
+
+It asks Tapnova for one run's work (the app's files, its saved scenarios, the devices), builds the app for the iOS Simulator,
+replays every scenario on every device, and sends back a picture after every step and the result.
+
+It holds no secret. Every call to Tapnova carries the identity token GitHub signs for this job (OIDC), which names this
+repository, this workflow file and this run; Tapnova checks it against the run it sent here.
+"""
+import base64, json, os, re, subprocess, sys, time, traceback, urllib.error, urllib.request
+
+RUN = os.environ.get("TAPNOVA_RUN", "")
+API = os.environ.get("TAPNOVA_API", "").rstrip("/")
+if not re.fullmatch(r"ios_[0-9a-f]{20}", RUN) or not re.fullmatch(r"https://[a-z0-9.-]+", API):
+    sys.exit("bad inputs: this workflow is started by Tapnova, not by hand")
+BASE = API + "/account/ios-run/" + RUN
+WORK = os.path.abspath("work")
+APP_DIR = os.path.join(WORK, "app")
+SHOTS = os.path.join(WORK, "shots")
+EXPECT_WAIT = 8.0
+
+
+class Fault(Exception):
+    """A failure with who it belongs to: platform (ours) or app (the customer's)."""
+
+    def __init__(self, msg, platform):
+        super().__init__(msg)
+        self.platform = platform
+
+
+def sh(args, timeout=900, cwd=None, check=False):
+    try:
+        p = subprocess.run(args, cwd=cwd, timeout=timeout, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        out, rc = p.stdout or "", p.returncode
+    except subprocess.TimeoutExpired as e:
+        out, rc = (e.stdout or "") if isinstance(e.stdout, str) else "", 124
+    if check and rc != 0:
+        raise RuntimeError("%s failed (%d): %s" % (args[0:3], rc, out[-600:]))
+    return rc, out
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def identity():
+    """GitHub's signed token for this job, made for Tapnova's address only."""
+    url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=" + urllib.request.quote(API, safe="")
+    req = urllib.request.Request(url, headers={"Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r)["value"]
+
+
+def call(path, body=None, tries=3):
+    data = json.dumps(body if body is not None else {}).encode()
+    last = None
+    for i in range(tries):
+        req = urllib.request.Request(BASE + path, data=data, method="POST",
+                                     headers={"Authorization": "Bearer " + identity(), "Content-Type": "application/json", "User-Agent": "tapnova-ios-runner"})
+        try:
+            with urllib.request.urlopen(req, timeout=90) as r:
+                return r.status, json.load(r)
+        except urllib.error.HTTPError as e:
+            text = e.read().decode("utf-8", "replace")
+            try:
+                msg = json.loads(text)
+            except Exception:
+                msg = {"message": text[:300]}
+            if e.code < 500:
+                return e.code, msg
+            last = (e.code, msg)
+        except Exception as e:  # the network: once more
+            last = (0, {"message": str(e)})
+        time.sleep(3 * (i + 1))
+    return last
+
+
+# ---- the simulator ----
+
+def simulators():
+    _, out = sh(["xcrun", "simctl", "list", "devices", "available", "-j"])
+    devs = []
+    for runtime, lst in json.loads(out)["devices"].items():
+        if "iOS" not in runtime:
+            continue
+        for d in lst:
+            devs.append((runtime, d["name"], d["udid"]))
+    devs.sort()
+    return devs
+
+
+def pick_simulator(prefixes):
+    devs = simulators()
+    for p in prefixes:
+        hit = [d for d in devs if d[1].startswith(p)]
+        if hit:
+            return hit[-1]  # the newest iOS that has it
+    return None
+
+
+class Phone:
+    def __init__(self, udid):
+        self.udid = udid
+
+    def axe(self, *args, timeout=60):
+        return sh(["axe", *args, "--udid", self.udid], timeout=timeout)
+
+    def tree(self):
+        rc, out = self.axe("describe-ui")
+        if rc != 0:
+            return []
+        try:
+            start = out.index("[") if "[" in out else 0
+            return flat(json.loads(out[start:]))
+        except Exception:
+            return []
+
+    def texts(self):
+        return [t for n in self.tree() for t in (n["label"], n["value"]) if t]
+
+    def find(self, text, fields=False):
+        """The node that shows text: an exact label first, then one that contains it; the smallest wins (the control, not its group)."""
+        nodes = [n for n in self.tree() if n["w"] > 0 and n["h"] > 0 and n["type"] != "Application"]
+        if fields:
+            nodes = [n for n in nodes if n["type"] in ("TextField", "SecureTextField", "TextArea", "SearchField")] or nodes
+        for match in (lambda n: n["label"] == text or n["value"] == text, lambda n: text in n["label"] or text in n["value"]):
+            hit = [n for n in nodes if match(n)]
+            if hit:
+                return min(hit, key=lambda n: n["w"] * n["h"])
+        return None
+
+    def tap(self, n):
+        return self.axe("tap", "-x", str(int(n["x"] + n["w"] / 2)), "-y", str(int(n["y"] + n["h"] / 2)))
+
+    def screen_size(self):
+        for n in self.tree():
+            if n["type"] == "Application":
+                return n["w"], n["h"]
+        return 390, 800
+
+    def shot(self, path):
+        png = path + ".png"
+        rc, out = sh(["xcrun", "simctl", "io", self.udid, "screenshot", png], timeout=60)
+        if rc != 0:
+            return None
+        # a JPEG the report can hold: at most 1100 px tall
+        rc, _ = sh(["sips", "-s", "format", "jpeg", "-s", "formatOptions", "55", "-Z", "1100", png, "--out", path], timeout=60)
+        return path if rc == 0 and os.path.getsize(path) < 390 * 1024 else None
+
+
+def flat(tree):
+    out = []
+
+    def walk(n):
+        if isinstance(n, list):
+            for x in n:
+                walk(x)
+        elif isinstance(n, dict):
+            f = n.get("frame") or {}
+            out.append({"type": n.get("type") or "", "label": n.get("AXLabel") or "", "value": n.get("AXValue") or "",
+                        "x": f.get("x", 0), "y": f.get("y", 0), "w": f.get("width", 0), "h": f.get("height", 0)})
+            walk(n.get("children") or [])
+
+    walk(tree)
+    return out
+
+
+# ---- a scenario's steps, the same ones Tapnova's own phones run ----
+
+def describe(step):
+    if len(step) != 1:
+        return "+".join(sorted(step))
+    k = next(iter(step))
+    return k + " " + json.dumps(step[k], ensure_ascii=False)[:80]
+
+
+def type_text(phone, text):
+    rc, out = phone.axe("type", str(text))
+    if rc != 0:
+        return "the text could not be typed on the simulator's keyboard (it types what a US keyboard has): " + out[-200:]
+    return ""
+
+
+def scroll(phone, direction):
+    w, h = phone.screen_size()
+    x = str(int(w / 2))
+    a, b = (str(int(h * 0.70)), str(int(h * 0.30))) if direction != "up" else (str(int(h * 0.30)), str(int(h * 0.70)))
+    return phone.axe("swipe", "--start-x", x, "--start-y", a, "--end-x", x, "--end-y", b)
+
+
+def run_step(phone, step):
+    """'' when the step held, else why not."""
+    if len(step) != 1:
+        return "a step has exactly one action"
+    kind, arg = next(iter(step.items()))
+    if kind == "tap_text":
+        n = wait_for(lambda: phone.find(str(arg)), 5)
+        if not n:
+            return "%r is not on the screen: %s" % (arg, " | ".join(phone.texts())[:400])
+        rc, out = phone.tap(n)
+        return "" if rc == 0 else "the tap failed: " + out[-200:]
+    if kind == "fill":
+        for f in arg if isinstance(arg, list) else []:
+            n = wait_for(lambda: phone.find(str(f.get("label", "")), fields=True), 5)
+            if not n:
+                return "the field %r is not on the screen: %s" % (f.get("label"), " | ".join(phone.texts())[:400])
+            phone.tap(n)
+            time.sleep(0.8)
+            why = type_text(phone, f.get("text", ""))
+            if why:
+                return why
+        return ""
+    if kind == "type_text":
+        return type_text(phone, arg)
+    if kind == "scroll_to":
+        for _ in range(10):
+            if phone.find(str(arg)):
+                return ""
+            scroll(phone, "down")
+            time.sleep(0.7)
+        return "%r was not reached by scrolling down" % (arg,)
+    if kind == "back":
+        n = phone.find("Back")
+        if n:
+            phone.tap(n)
+        else:  # iOS has no Back key: the swipe from the left edge
+            w, h = phone.screen_size()
+            phone.axe("swipe", "--start-x", "2", "--start-y", str(int(h / 2)), "--end-x", str(int(w * 0.8)), "--end-y", str(int(h / 2)))
+        return ""
+    if kind == "wait_ms":
+        time.sleep(min(max(float(arg or 0), 0), 10000) / 1000)
+        return ""
+    if kind == "set_device":
+        return ""  # the device's settings are the iOS device's own here
+    if kind in ("expect_text", "expect_no_text"):
+        want_no = kind == "expect_no_text"
+        end = time.time() + EXPECT_WAIT
+        last = ""
+        while True:
+            last = " | ".join(phone.texts())
+            if (str(arg) in last) != want_no:
+                return ""
+            if time.time() > end:
+                break
+            time.sleep(0.5)
+        return ("%r is still on the screen: %s" if want_no else "%r is not on the screen: %s") % (arg, last[:500])
+    return "unknown step (tap_text, fill, type_text, scroll_to, back, wait_ms, set_device, expect_text, expect_no_text)"
+
+
+def wait_for(fn, seconds):
+    end = time.time() + seconds
+    while True:
+        v = fn()
+        if v or time.time() > end:
+            return v
+        time.sleep(0.5)
+
+
+# ---- the run ----
+
+class Frames:
+    def __init__(self, limit):
+        self.n, self.limit, self.list = 0, limit, []
+
+    def take(self, phone, device, caption, ok):
+        if self.n >= self.limit:
+            return -1
+        path = phone.shot(os.path.join(SHOTS, "%d.jpg" % self.n))
+        if not path:
+            return -1
+        code, _ = call("/frame", {"n": self.n, "jpeg": base64.b64encode(open(path, "rb").read()).decode()})
+        if code != 200:
+            return -1
+        self.list.append({"n": self.n, "device": device, "caption": caption[:160], "ok": ok})
+        self.n += 1
+        return self.n - 1
+
+
+def build(work):
+    os.makedirs(APP_DIR, exist_ok=True)
+    for rel, text in work["files"].items():
+        write(rel, text.encode())
+    for rel, b64 in (work.get("bin") or {}).items():
+        write(rel, base64.b64decode(b64))
+    # the project has no ios/ folder: it is made here, for this run only
+    rc, out = sh(["flutter", "create", "--platforms", "ios", "--org", "dev.tapnova.check", "."], cwd=APP_DIR, timeout=300)
+    if rc != 0:
+        raise Fault("the iOS project could not be made from the app: " + out[-500:], platform=False)
+    rc, out = sh(["flutter", "pub", "get"], cwd=APP_DIR, timeout=600)
+    if rc != 0:
+        raise Fault("flutter pub get failed: " + out[-700:], platform=False)
+    rc, out = sh(["flutter", "build", "ios", "--simulator", "--debug"], cwd=APP_DIR, timeout=1200)
+    log(out[-1500:])
+    if rc != 0:
+        raise Fault("the app does not build for iOS: " + out[-900:], platform=False)
+    root = os.path.join(APP_DIR, "build", "ios", "iphonesimulator")
+    apps = [os.path.join(root, d) for d in os.listdir(root) if d.endswith(".app")] if os.path.isdir(root) else []
+    if not apps:
+        raise Fault("the build made no app", platform=True)
+    _, bid = sh(["/usr/libexec/PlistBuddy", "-c", "Print :CFBundleIdentifier", os.path.join(apps[0], "Info.plist")])
+    return apps[0], bid.strip()
+
+
+def write(rel, data):
+    rel = rel.replace("\\", "/")
+    if rel.startswith("/") or ".." in rel.split("/"):
+        return
+    path = os.path.join(APP_DIR, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+def run_device(dev, app, bundle, scenarios, frames):
+    out = {"key": dev["key"], "label": dev["label"], "passed": False, "scenarios": []}
+    sim = pick_simulator(dev["simulator"])
+    if not sim:
+        out["problem"] = "this machine has no such simulator"
+        return out, True
+    udid = sim[2]
+    log("device", dev["key"], "on", sim[1], sim[0].split(".")[-1])
+    phone = Phone(udid)
+    rc, o = sh(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=420)
+    if rc != 0:
+        out["problem"] = "the simulator did not start"
+        return out, True
+    try:
+        if dev.get("dark"):
+            sh(["xcrun", "simctl", "ui", udid, "appearance", "dark"], timeout=240)
+        if dev.get("text_size"):
+            sh(["xcrun", "simctl", "ui", udid, "content_size", dev["text_size"]], timeout=120)
+        launch = ["xcrun", "simctl", "launch", udid, bundle]
+        if dev.get("locale"):
+            launch += ["-AppleLanguages", "(%s)" % dev["locale"], "-AppleLocale", dev["locale"]]
+        all_ok = True
+        for sc in scenarios:
+            # every scenario starts from a fresh install: no state left by the one before
+            sh(["xcrun", "simctl", "terminate", udid, bundle], timeout=60)
+            sh(["xcrun", "simctl", "uninstall", udid, bundle], timeout=120)
+            rc, o = sh(["xcrun", "simctl", "install", udid, app], timeout=300)
+            if rc != 0:
+                out["problem"] = "the app could not be installed on the simulator: " + o[-300:]
+                return out, True
+            rc, o = sh(launch, timeout=120)
+            if rc != 0:
+                out["problem"] = "the app did not start: " + o[-300:]
+                return out, False
+            wait_for(lambda: len(phone.texts()) > 0, 20)
+            time.sleep(1.5)
+            steps, passed = [], True
+            frames.take(phone, dev["key"], sc["name"] + ": opened", True)
+            for i, step in enumerate(sc["steps"]):
+                why = run_step(phone, step)
+                time.sleep(0.6)
+                ok = why == ""
+                do = describe(step)
+                n = frames.take(phone, dev["key"], "%s: %s" % (sc["name"], do), ok)
+                steps.append({"step": i + 1, "do": do, "ok": ok, "detail": why[:600], "frame": n})
+                log(" ", sc["name"], i + 1, do, "ok" if ok else "FAILED: " + why[:200])
+                if not ok:
+                    passed = False
+                    break
+            out["scenarios"].append({"name": sc["name"], "passed": passed, "steps": steps})
+            all_ok = all_ok and passed
+        out["passed"] = all_ok
+        return out, False
+    finally:
+        sh(["xcrun", "simctl", "shutdown", udid], timeout=120)
+
+
+def main():
+    os.makedirs(SHOTS, exist_ok=True)
+    code, work = call("/claim")
+    if code != 200:
+        sys.exit("Tapnova did not give this job the run (%s): %s" % (code, work.get("message")))
+    log("run", RUN, "app", work.get("app"), "devices", [d["key"] for d in work["devices"]], "scenarios", [s["name"] for s in work["scenarios"]])
+    frames = Frames(int(work.get("max_frames", 120)))
+    result = {"devices": [], "frames": frames.list}
+    try:
+        if not work["scenarios"]:
+            raise Fault("the project has no saved scenario to replay", platform=False)
+        app, bundle = build(work)
+        rc, out = sh(["brew", "install", "cameroncooke/axe/axe"], timeout=600)
+        if rc != 0:
+            raise Fault("the screen reader could not be installed on the machine: " + out[-300:], platform=True)
+        ours = 0
+        for dev in work["devices"]:
+            d, platform_fault = run_device(dev, app, bundle, work["scenarios"], frames)
+            ours += platform_fault
+            result["devices"].append(d)
+        if ours and ours == len(result["devices"]):
+            raise Fault(result["devices"][0].get("problem", "the simulators did not start"), platform=True)
+    except Fault as e:
+        result["error"], result["fault"] = str(e)[:900], "platform" if e.platform else "app"
+    except Exception as e:
+        traceback.print_exc()
+        result["error"], result["fault"] = "the runner failed: " + str(e)[:600], "platform"
+    code, out = call("/result", result)
+    log("result sent:", code, out)
+    if code != 200:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
