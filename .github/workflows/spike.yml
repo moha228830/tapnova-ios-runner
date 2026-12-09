@@ -1,0 +1,39 @@
+# Measurement spike (plan phase C, step 1): can a Flutter app of ours be built for the iOS Simulator on a GitHub macOS runner, how
+# long does each part take, and can the simulator's screen be read and tapped by element name? Run by hand; nothing calls Tapnova.
+name: ios-spike
+on:
+  workflow_dispatch:
+    inputs:
+      flutter:
+        description: Flutter version (empty = newest stable)
+        required: false
+        default: ""
+permissions:
+  contents: read
+jobs:
+  spike:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Machine
+        run: |
+          sw_vers; sysctl -n machdep.cpu.brand_string; sysctl -n hw.ncpu hw.memsize
+          xcodebuild -version
+          xcrun simctl list devices available | grep -E "iPhone|iPad" | head -20
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ inputs.flutter }}
+          cache: true
+      - name: Spike
+        run: bash scripts/spike.sh
+      - name: Results
+        if: always()
+        run: cat out/timings.txt >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: spike
+          path: out
+          retention-days: 7
