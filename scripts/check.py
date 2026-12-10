@@ -260,6 +260,178 @@ def wait_for(fn, seconds):
         time.sleep(0.5)
 
 
+# ---- a website in a phone browser ----
+
+class WebFrames:
+    """Frames.take for a browser page."""
+
+    def __init__(self, frames):
+        self.frames = frames
+
+    def take(self, page, device, caption, ok):
+        f = self.frames
+        if f.n >= f.limit:
+            return -1
+        path = os.path.join(SHOTS, "%d.jpg" % f.n)
+        try:
+            page.screenshot(path=path, type="jpeg", quality=70, timeout=15000)
+        except Exception:
+            return -1
+        code, _ = call("/frame", {"n": f.n, "jpeg": base64.b64encode(open(path, "rb").read()).decode()})
+        if code != 200:
+            return -1
+        f.list.append({"n": f.n, "device": device, "caption": caption[:160], "ok": ok})
+        f.n += 1
+        return f.n - 1
+
+
+def web_setup():
+    """The browsers, installed on the machine for this run."""
+    rc, out = sh([sys.executable, "-m", "pip", "install", "--quiet", "--break-system-packages", "playwright"], timeout=600)
+    if rc != 0:
+        rc, out = sh([sys.executable, "-m", "pip", "install", "--quiet", "--user", "playwright"], timeout=600)
+    if rc != 0:
+        raise Fault("the browser driver could not be installed on the machine: " + out[-300:], platform=True)
+    rc, out = sh([sys.executable, "-m", "playwright", "install", "webkit", "chromium"], timeout=900)
+    if rc != 0:
+        raise Fault("the browsers could not be installed on the machine: " + out[-300:], platform=True)
+
+
+def web_find(page, text, fields=False):
+    """The element that shows text: a field by its label or placeholder; otherwise an exact text first, then one that contains it."""
+    tries = []
+    if fields:
+        tries += [page.get_by_label(text, exact=True), page.get_by_placeholder(text, exact=True), page.get_by_label(text), page.get_by_placeholder(text)]
+    else:
+        tries += [page.get_by_role("button", name=text, exact=True), page.get_by_role("link", name=text, exact=True),
+                  page.get_by_text(text, exact=True), page.get_by_text(text)]
+    for loc in tries:
+        try:
+            n = loc.count()
+            for i in range(min(n, 5)):
+                if loc.nth(i).is_visible():
+                    return loc.nth(i)
+        except Exception:
+            pass
+    return None
+
+
+def web_text(page):
+    try:
+        return " | ".join(t.strip() for t in page.inner_text("body", timeout=5000).splitlines() if t.strip())
+    except Exception:
+        return ""
+
+
+def web_step(page, step):
+    """One step of a scenario in the browser: "" when it held, the reason when it did not."""
+    if not isinstance(step, dict) or len(step) != 1:
+        return "a step has exactly one action"
+    kind, arg = next(iter(step.items()))
+    try:
+        if kind == "tap_text":
+            el = wait_for(lambda: web_find(page, str(arg)), 5)
+            if not el:
+                return "%r is not on the page: %s" % (arg, web_text(page)[:400])
+            el.click(timeout=8000)
+            return ""
+        if kind == "fill":
+            for f in arg if isinstance(arg, list) else []:
+                el = wait_for(lambda: web_find(page, str(f.get("label", "")), fields=True), 5)
+                if not el:
+                    return "the field %r is not on the page: %s" % (f.get("label"), web_text(page)[:400])
+                el.fill(str(f.get("text", "")), timeout=8000)
+            return ""
+        if kind == "type_text":
+            page.keyboard.type(str(arg))
+            return ""
+        if kind == "scroll_to":
+            el = wait_for(lambda: web_find(page, str(arg)), 5)
+            if not el:
+                return "%r is not on the page" % (arg,)
+            el.scroll_into_view_if_needed(timeout=8000)
+            return ""
+        if kind == "back":
+            page.go_back(timeout=15000)
+            return ""
+        if kind == "wait_ms":
+            time.sleep(min(max(float(arg or 0), 0), 10000) / 1000)
+            return ""
+        if kind == "set_device":
+            return ""  # the device is the browser's own here
+        if kind in ("expect_text", "expect_no_text"):
+            want_no = kind == "expect_no_text"
+            end = time.time() + EXPECT_WAIT
+            last = ""
+            while True:
+                last = web_text(page)
+                if (str(arg) in last) != want_no:
+                    return ""
+                if time.time() > end:
+                    break
+                time.sleep(0.5)
+            return ("%r is still on the page: %s" if want_no else "%r is not on the page: %s") % (arg, last[:500])
+    except Exception as e:
+        return "the step failed in the browser: " + str(e).splitlines()[0][:300]
+    return "unknown step (tap_text, fill, type_text, scroll_to, back, wait_ms, set_device, expect_text, expect_no_text)"
+
+
+def run_web_device(pw, dev, url, scenarios, frames):
+    """The scenarios on the site at url, in one phone browser. Every scenario starts with a clean browser (no cookies kept)."""
+    web = dev["web"]
+    out = {"key": dev["key"], "label": dev["label"], "passed": False, "scenarios": []}
+    try:
+        browser = getattr(pw, web["engine"]).launch()
+    except Exception as e:
+        out["problem"] = "the browser did not start: " + str(e).splitlines()[0][:200]
+        return out, True
+    shots = WebFrames(frames)
+    try:
+        opts = dict(pw.devices.get(web.get("profile", ""), {}))
+        opts.pop("default_browser_type", None)
+        if not opts:
+            opts = {"viewport": {"width": 390, "height": 844}, "device_scale_factor": 3, "is_mobile": web["engine"] != "firefox", "has_touch": True}
+        if dev.get("locale"):
+            opts["locale"] = dev["locale"]
+        if dev.get("dark"):
+            opts["color_scheme"] = "dark"
+        all_ok = True
+        for sc in scenarios:
+            ctx = browser.new_context(**opts)
+            page = ctx.new_page()
+            steps, passed = [], True
+            try:
+                try:
+                    resp = page.goto(url, wait_until="load", timeout=45000)
+                    opened = "" if resp is None or resp.status < 400 else "the site answered %d" % resp.status
+                except Exception as e:
+                    opened = "the site did not open: " + str(e).splitlines()[0][:200]
+                time.sleep(1.0)
+                n = shots.take(page, dev["key"], sc["name"] + ": opened", opened == "")
+                if opened:
+                    steps.append({"step": 0, "do": "open " + url, "ok": False, "detail": opened, "frame": n})
+                    passed = False
+                for i, step in enumerate(sc["steps"] if passed else []):
+                    why = web_step(page, step)
+                    time.sleep(0.6)
+                    ok = why == ""
+                    do = describe(step)
+                    n = shots.take(page, dev["key"], "%s: %s" % (sc["name"], do), ok)
+                    steps.append({"step": i + 1, "do": do, "ok": ok, "detail": why[:600], "frame": n})
+                    log(" ", sc["name"], i + 1, do, "ok" if ok else "FAILED: " + why[:200])
+                    if not ok:
+                        passed = False
+                        break
+            finally:
+                ctx.close()
+            out["scenarios"].append({"name": sc["name"], "passed": passed, "steps": steps})
+            all_ok = all_ok and passed
+        out["passed"] = all_ok
+        return out, False
+    finally:
+        browser.close()
+
+
 # ---- the run ----
 
 class Frames:
@@ -413,19 +585,12 @@ def main():
     frames = Frames(int(work.get("max_frames", 120)))
     result = {"devices": [], "frames": frames.list, "videos": []}
     try:
-        if not work["scenarios"]:
+        if work.get("site"):
+            run_site(work, frames, result)
+        elif not work["scenarios"]:
             raise Fault("the project has no saved scenario to replay", platform=False)
-        app, bundle = build(work)
-        rc, out = sh(["brew", "install", "cameroncooke/axe/axe"], timeout=600)
-        if rc != 0:
-            raise Fault("the screen reader could not be installed on the machine: " + out[-300:], platform=True)
-        ours = 0
-        for dev in work["devices"]:
-            d, platform_fault = run_device(dev, app, bundle, work["scenarios"], frames, result["videos"])
-            ours += platform_fault
-            result["devices"].append(d)
-        if ours and ours == len(result["devices"]):
-            raise Fault(result["devices"][0].get("problem", "the simulators did not start"), platform=True)
+        else:
+            run_app(work, frames, result)
     except Fault as e:
         result["error"], result["fault"] = str(e)[:900], "platform" if e.platform else "app"
     except Exception as e:
@@ -435,6 +600,38 @@ def main():
     log("result sent:", code, out)
     if code != 200:
         sys.exit(1)
+
+
+def run_site(work, frames, result):
+    """A site check: the site's scenarios in each phone browser."""
+    if not work["scenarios"]:
+        raise Fault("the project has no site scenario to replay (.tapnova/site-scenarios/<name>.json)", platform=False)
+    web_setup()
+    from playwright.sync_api import sync_playwright
+    ours = 0
+    with sync_playwright() as pw:
+        for dev in work["devices"]:
+            log("browser", dev["key"], dev["web"]["engine"], "on", work["site"])
+            d, platform_fault = run_web_device(pw, dev, work["site"], work["scenarios"], frames)
+            ours += platform_fault
+            result["devices"].append(d)
+    if ours and ours == len(result["devices"]):
+        raise Fault(result["devices"][0].get("problem", "the browsers did not start"), platform=True)
+
+
+def run_app(work, frames, result):
+    """An iOS check: the app built for the simulator, its scenarios on each device."""
+    app, bundle = build(work)
+    rc, out = sh(["brew", "install", "cameroncooke/axe/axe"], timeout=600)
+    if rc != 0:
+        raise Fault("the screen reader could not be installed on the machine: " + out[-300:], platform=True)
+    ours = 0
+    for dev in work["devices"]:
+        d, platform_fault = run_device(dev, app, bundle, work["scenarios"], frames, result["videos"])
+        ours += platform_fault
+        result["devices"].append(d)
+    if ours and ours == len(result["devices"]):
+        raise Fault(result["devices"][0].get("problem", "the simulators did not start"), platform=True)
 
 
 if __name__ == "__main__":
