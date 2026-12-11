@@ -7,7 +7,7 @@ replays every scenario on every device, and sends back a picture after every ste
 It holds no secret. Every call to Tapnova carries the identity token GitHub signs for this job (OIDC), which names this
 repository, this workflow file and this run; Tapnova checks it against the run it sent here.
 """
-import base64, json, os, re, signal, subprocess, sys, time, traceback, urllib.error, urllib.request
+import base64, json, os, re, shutil, signal, subprocess, sys, time, traceback, urllib.error, urllib.request
 
 RUN = os.environ.get("TAPNOVA_RUN", "")
 API = os.environ.get("TAPNOVA_API", "").rstrip("/")
@@ -452,6 +452,39 @@ class Frames:
         return self.n - 1
 
 
+def mp4_brand(path):
+    """The file's major brand: "qt  " for a QuickTime film (what the simulator writes), "isom" or "mp42" for an MP4."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(12)
+        return head[8:12].decode("latin-1") if head[4:8] == b"ftyp" else ""
+    except OSError:
+        return ""
+
+
+def playable(path):
+    """The simulator's film is a QuickTime file named .mp4: Chrome plays it, Firefox and some phones do not. The same
+    pictures are put in an MP4 box (no new encoding: seconds), with the index first so a browser starts playing at once.
+    ffmpeg when the machine has it, else macOS's own avconvert; the original when neither gives an MP4."""
+    out = path[:-4] + ".web.mp4"
+    tries = []
+    if shutil.which("ffmpeg"):
+        tries.append(["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-c", "copy", "-movflags", "+faststart", "-brand", "mp42", out])
+    if shutil.which("avconvert"):
+        tries.append(["avconvert", "--preset", "PresetPassthrough", "--source", path, "--output", out, "--replace"])
+    for cmd in tries:
+        try:
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+        except Exception as e:
+            log("the film could not be put in an MP4 box:", e)
+            continue
+        if os.path.exists(out) and os.path.getsize(out) > 0 and mp4_brand(out) not in ("", "qt  "):
+            log("film:", mp4_brand(path), "->", mp4_brand(out), "with", cmd[0])
+            return out
+    log("film kept as", repr(mp4_brand(path)))
+    return path
+
+
 class Film:
     """The screen of one device recorded for the whole of its scenarios, then sent straight to Tapnova's storage."""
 
@@ -465,6 +498,7 @@ class Film:
         try:
             self.proc.send_signal(signal.SIGINT)
             self.proc.wait(timeout=60)
+            self.path = playable(self.path)
             size = os.path.getsize(self.path)
             if size <= 0 or size > 40 * 1024 * 1024:
                 return False
