@@ -123,14 +123,23 @@ class Phone:
         return [t for n in self.tree() for t in (n["label"], n["value"]) if t]
 
     def find(self, text, fields=False):
-        """The node that shows text: an exact label first, then one that contains it; the smallest wins (the control, not its group)."""
+        """The node that shows text, matched as Tapnova's Android phones match it (pickElement): Arabic folded (fold), then
+        the whole label first, then one line of it (a tab reads "Cart\nTab 2 of 4": its line "Cart" is an exact match, which
+        a card's "Add to cart" must not beat), then a label that contains it. In each, a control before a plain text, and the
+        smallest (the control, not its group)."""
         nodes = [n for n in self.tree() if n["w"] > 0 and n["h"] > 0 and n["type"] != "Application"]
         if fields:
             nodes = [n for n in nodes if n["type"] in ("TextField", "SecureTextField", "TextArea", "SearchField")] or nodes
-        for match in (lambda n: n["label"] == text or n["value"] == text, lambda n: text in n["label"] or text in n["value"]):
+        w = fold(text)
+        if not w:
+            return None
+        whole = lambda n: fold(n["label"]) == w or fold(n["value"]) == w
+        line = lambda n: any(fold(x) == w for x in (n["label"] + "\n" + n["value"]).split("\n"))
+        part = lambda n: w in fold(n["label"]) or w in fold(n["value"])
+        for match in (whole, line, part):
             hit = [n for n in nodes if match(n)]
             if hit:
-                return min(hit, key=lambda n: n["w"] * n["h"])
+                return min(hit, key=lambda n: (n["type"] in PASSIVE, n["w"] * n["h"]))
         return None
 
     def tap(self, n):
@@ -150,6 +159,21 @@ class Phone:
         # a JPEG the report can hold: at most 1100 px tall
         rc, _ = sh(["sips", "-s", "format", "jpeg", "-s", "formatOptions", "55", "-Z", "1100", png, "--out", path], timeout=60)
         return path if rc == 0 and os.path.getsize(path) < 390 * 1024 else None
+
+
+PASSIVE = ("StaticText", "Image", "Other", "Group")  # what shows, not what is pressed
+
+
+def fold(s):
+    """Text as Tapnova's Android phones compare it (foldText): Arabic marks and the tatweel gone, a letter written several
+    ways made one (أ إ آ ٱ -> ا, ى ئ -> ي, ة -> ه, ؤ -> و), spaces collapsed, lower case."""
+    out = []
+    for ch in str(s or ""):
+        c = ord(ch)
+        if 0x064B <= c <= 0x065F or c in (0x0670, 0x0640):
+            continue
+        out.append({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي", "ئ": "ي", "ة": "ه", "ؤ": "و"}.get(ch, ch))
+    return " ".join("".join(out).split()).lower()
 
 
 def flat(tree):
