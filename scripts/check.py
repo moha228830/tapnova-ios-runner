@@ -239,20 +239,33 @@ def scroll(phone, direction):
     return phone.axe("swipe", "--start-x", x, "--start-y", a, "--end-x", x, "--end-y", b)
 
 
+KEY_NAMES = {}  # what each key a scenario names showed on Tapnova's Android phone: an iOS accessibility tree has no keys
+
+
+def find_named(phone, text, fields=False):
+    """The control a step names: by what it shows; else, when the step names a Flutter key, by the name that key showed on the
+    Android phone (its first line: a card's lines are joined differently on iOS)."""
+    n = phone.find(text, fields)
+    if n or text not in KEY_NAMES:
+        return n
+    name = KEY_NAMES[text]
+    return phone.find(name, fields) or phone.find(name.split("\n")[0].strip(), fields)
+
+
 def run_step(phone, step):
     """'' when the step held, else why not."""
     if len(step) != 1:
         return "a step has exactly one action"
     kind, arg = next(iter(step.items()))
     if kind == "tap_text":
-        n = wait_for(lambda: phone.find(str(arg)), 5)
+        n = wait_for(lambda: find_named(phone, str(arg)), 5)
         if not n:
-            return "%r is not on the screen: %s" % (arg, " | ".join(phone.texts())[:400])
+            return "%r is not on the screen%s: %s" % (arg, no_key_name(arg), " | ".join(phone.texts())[:400])
         rc, out = phone.tap(n)
         return "" if rc == 0 else "the tap failed: " + out[-200:]
     if kind == "fill":
         for f in arg if isinstance(arg, list) else []:
-            n = wait_for(lambda: phone.find(str(f.get("label", "")), fields=True), 5)
+            n = wait_for(lambda: find_named(phone, str(f.get("label", "")), fields=True), 5)
             if not n:
                 return "the field %r is not on the screen: %s" % (f.get("label"), " | ".join(phone.texts())[:400])
             phone.tap(n)
@@ -265,7 +278,7 @@ def run_step(phone, step):
         return type_text(phone, arg)
     if kind == "scroll_to":
         for _ in range(10):
-            if phone.find(str(arg)):
+            if find_named(phone, str(arg)):
                 return ""
             scroll(phone, "down")
             time.sleep(0.7)
@@ -296,6 +309,17 @@ def run_step(phone, step):
             time.sleep(0.5)
         return ("%r is still on the screen: %s" if want_no else "%r is not on the screen: %s") % (arg, last[:500])
     return "unknown step (tap_text, fill, type_text, scroll_to, back, wait_ms, set_device, expect_text, expect_no_text)"
+
+
+KEY_LIKE = re.compile(r"^[a-z0-9]+([_-][a-z0-9]+)+$")
+
+
+def no_key_name(arg):
+    """When a step's text looks like a Flutter key Tapnova has no name for yet: said, so it is not read as the app's bug."""
+    a = str(arg)
+    if a in KEY_NAMES or not KEY_LIKE.match(a):
+        return ""
+    return " (%r looks like a Flutter key, which an iOS Simulator does not show; run the scenarios once on Tapnova's Android phone (run_scenarios) so the name it shows is learned)" % a
 
 
 def wait_for(fn, seconds):
@@ -782,14 +806,14 @@ def device_limit(out, api_missing):
     if out["passed"] or out.get("problem"):
         return ""
     failed = [st for sc in out["scenarios"] for st in sc["steps"] if not st["ok"]]
-    typing = [st for st in failed if st["detail"].startswith(TYPING_LIMIT)]
+    typing = [st for st in failed if st["detail"].startswith(TYPING_LIMIT) or "looks like a Flutter key" in st["detail"]]
     reasons = []
     if api_missing:
         reasons.append(API_LIMIT + ": " + api_missing)  # any step may need the API: none can be told apart from a bug here
     elif len(typing) < len(failed):
         return ""  # a failure the limits do not explain: the app's, said as such
     if typing:
-        reasons.append("text was not typed into a field on the simulator")
+        reasons.append("a step could not be done on the simulator (text not typed, or a Flutter key whose name is not learned yet)")
     return "; ".join(reasons)
 
 
@@ -862,6 +886,7 @@ def main():
     code, work = call("/claim")
     if code != 200:
         sys.exit("Tapnova did not give this job the run (%s): %s" % (code, work.get("message")))
+    KEY_NAMES.update({str(k): str(v) for k, v in (work.get("key_names") or {}).items()})
     log("run", RUN, "app", work.get("app"), "devices", [d["key"] for d in work["devices"]], "scenarios", [s["name"] for s in work["scenarios"]])
     frames = Frames(int(work.get("max_frames", 120)))
     result = {"devices": [], "frames": frames.list, "videos": []}
