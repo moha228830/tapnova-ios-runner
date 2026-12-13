@@ -7,7 +7,7 @@ replays every scenario on every device, and sends back a picture after every ste
 It holds no secret. Every call to Tapnova carries the identity token GitHub signs for this job (OIDC), which names this
 repository, this workflow file and this run; Tapnova checks it against the run it sent here.
 """
-import base64, json, os, re, shutil, signal, subprocess, sys, time, traceback, urllib.error, urllib.request
+import base64, http.client, http.cookiejar, http.server, json, os, re, shutil, signal, socketserver, subprocess, sys, threading, time, traceback, urllib.error, urllib.parse, urllib.request
 
 RUN = os.environ.get("TAPNOVA_RUN", "")
 API = os.environ.get("TAPNOVA_API", "").rstrip("/")
@@ -28,9 +28,9 @@ class Fault(Exception):
         self.platform = platform
 
 
-def sh(args, timeout=900, cwd=None, check=False):
+def sh(args, timeout=900, cwd=None, check=False, stdin=None):
     try:
-        p = subprocess.run(args, cwd=cwd, timeout=timeout, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        p = subprocess.run(args, cwd=cwd, timeout=timeout, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
         out, rc = p.stdout or "", p.returncode
     except subprocess.TimeoutExpired as e:
         out, rc = (e.stdout or "") if isinstance(e.stdout, str) else "", 124
@@ -178,10 +178,57 @@ def describe(step):
     return k + " " + json.dumps(step[k], ensure_ascii=False)[:80]
 
 
-def type_text(phone, text):
-    rc, out = phone.axe("type", str(text))
+PASTE_ALLOW = ("Allow Paste", "السماح باللصق")
+PASTE_MENU = ("Paste", "لصق")
+
+
+def field_has(phone, text):
+    """True when a text field on the screen holds text (what was typed is read back, never assumed)."""
+    for n in phone.tree():
+        if n["type"] in ("TextField", "SecureTextField", "TextArea", "SearchField") and text in n["value"]:
+            return True
+    return False
+
+
+def allow_paste(phone):
+    """iOS asks before an app reads what another put on the pasteboard: the check says yes, as a person would."""
+    for _ in range(6):
+        n = next((phone.find(t) for t in PASTE_ALLOW if phone.find(t)), None)
+        if n:
+            phone.tap(n)
+            return
+        time.sleep(0.4)
+
+
+def paste_text(phone, text, field):
+    """Text a US keyboard cannot type (Arabic, emoji): put on the simulator's pasteboard and pasted into the focused field,
+    first with the keyboard's Cmd+V, else with the field's own Paste menu; then read back from the field."""
+    rc, out = sh(["xcrun", "simctl", "pbcopy", phone.udid], timeout=30, stdin=str(text))
     if rc != 0:
-        return "the text could not be typed on the simulator's keyboard (it types what a US keyboard has): " + out[-200:]
+        return "the pasteboard could not be set: " + out[-200:]
+    phone.axe("key-combo", "--modifiers", "227", "--key", "25")  # Cmd (227) + V (25), HID codes
+    allow_paste(phone)
+    if wait_for(lambda: field_has(phone, text), 3):
+        return ""
+    if field:  # the field's menu: a long press, then Paste
+        cx, cy = str(int(field["x"] + field["w"] / 2)), str(int(field["y"] + field["h"] / 2))
+        phone.axe("touch", "-x", cx, "-y", cy, "--down", "--up", "--delay", "1.2")
+        menu = wait_for(lambda: next((phone.find(t) for t in PASTE_MENU if phone.find(t)), None), 4)
+        if menu:
+            phone.tap(menu)
+            allow_paste(phone)
+            if wait_for(lambda: field_has(phone, text), 3):
+                return ""
+    return TYPING_LIMIT + ": neither the keyboard nor the field's Paste put %r in the field" % (str(text)[:40],)
+
+
+def type_text(phone, text, field=None):
+    text = str(text)
+    if not text.isascii():
+        return paste_text(phone, text, field)
+    rc, out = phone.axe("type", text)
+    if rc != 0:
+        return TYPING_LIMIT + " (it types what a US keyboard has): " + out[-200:]
     return ""
 
 
@@ -210,7 +257,7 @@ def run_step(phone, step):
                 return "the field %r is not on the screen: %s" % (f.get("label"), " | ".join(phone.texts())[:400])
             phone.tap(n)
             time.sleep(0.8)
-            why = type_text(phone, f.get("text", ""))
+            why = type_text(phone, f.get("text", ""), n)
             if why:
                 return why
         return ""
@@ -432,6 +479,182 @@ def run_web_device(pw, dev, url, scenarios, frames):
         browser.close()
 
 
+# ---- the project's API, served on the Mac where the app looks for it ----
+
+API_PORT = 3001  # where the app calls its API in the project's sandbox (127.0.0.1:3001)
+HOP = {"connection", "keep-alive", "proxy-connection", "transfer-encoding", "te", "trailer", "upgrade", "host", "content-length"}
+
+
+class SandboxAPI:
+    """127.0.0.1:3001 on this Mac, forwarded to the project's own sandbox through the link Tapnova gave the run: the iOS
+    Simulator shares the Mac's loopback, so the app reaches the same API and data as on the Android phones of the test.
+    Requests are served in parallel over a shared pool of open HTTPS connections (no new handshake per call: about 170 ms a
+    call instead of about 410 ms measured from Kuwait).
+    The link is a credential: it is never printed (a public runner repository's logs are public)."""
+
+    scheme, connect = "https", http.client.HTTPSConnection  # (a test serves a fake sandbox over plain HTTP)
+
+    def __init__(self, link):
+        u = urllib.parse.urlsplit(link)
+        if u.scheme != self.scheme or not u.hostname:
+            raise ValueError("the sandbox link is not an https address")
+        self.link, self.host, self.port = link, u.hostname, u.port
+        self.lock = threading.Lock()
+        self.pool = []  # idle open connections to the sandbox, shared by every request
+        self.cookie = ""
+        self.server = None
+
+    def sign_in(self):
+        """Opens the link once: the sandbox answers with its session cookie, kept here (never given to the app)."""
+        jar = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+        try:
+            r = opener.open(urllib.request.Request(self.link, headers={"User-Agent": "tapnova-ios-runner"}), timeout=60)
+            final = r.geturl()
+            r.read(1)
+        except urllib.error.HTTPError as e:
+            final = e.geturl()  # the cookie is set before the page answers; a page error says nothing about the API
+        host = urllib.parse.urlsplit(final).hostname or self.host  # the sandbox's own address, where the link lands
+        got = "; ".join("%s=%s" % (c.name, c.value) for c in jar if c.domain.lstrip(".") == host)
+        if not got:
+            raise RuntimeError("the sandbox gave no session for the link (it may have expired)")
+        with self.lock:
+            if host != self.host:
+                self.host = host
+                for c in self.pool:  # connections to the old address are not reused
+                    c.close()
+                self.pool = []
+            self.cookie = got
+
+    POOL_MAX = 16
+
+    def take(self, fresh=False):
+        with self.lock:
+            if self.pool and not fresh:
+                return self.pool.pop()
+            host = self.host
+        port = self.port
+        return self.connect(host, port, timeout=60) if port else self.connect(host, timeout=60)
+
+    def give_back(self, c):
+        with self.lock:
+            if c.host == self.host and len(self.pool) < self.POOL_MAX:
+                self.pool.append(c)
+                return
+        c.close()
+
+    def forward(self, method, path, headers, body):
+        """(status, headers, body) of the sandbox's answer. A dropped keep-alive connection is opened again once; a session the
+        sandbox no longer knows is signed in again once."""
+        for attempt in range(3):
+            h = {k: v for k, v in headers if k.lower() not in HOP and k.lower() != "cookie"}
+            own = [v for k, v in headers if k.lower() == "cookie"]
+            with self.lock:
+                h["Cookie"] = "; ".join(own + [self.cookie])
+            h["Host"] = self.host
+            # one stable name toward the sandbox: Cloudflare refuses some clients by their name (error 1010), and a check
+            # must not pass or fail by the name of the app's HTTP library
+            h["User-Agent"] = "tapnova-ios-runner"
+            c = self.take(fresh=attempt > 0)
+            try:
+                c.request(method, path, body=body, headers=h)
+                r = c.getresponse()
+                data = r.read()
+            except (http.client.HTTPException, OSError):
+                c.close()  # a connection the sandbox closed while idle: once more on a new one
+                if attempt == 2:
+                    raise
+                continue
+            if r.will_close:
+                c.close()
+            else:
+                self.give_back(c)
+            if r.status == 401 and b"through the link" in data[:300] and attempt < 2:
+                self.sign_in()
+                continue
+            out = [(k, v) for k, v in r.getheaders() if k.lower() not in HOP and not (k.lower() == "set-cookie" and v.startswith("__Host-tnv"))]
+            return r.status, out, data
+        raise RuntimeError("unreachable")
+
+    def start(self):
+        self.sign_in()
+        api = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"  # the app's client keeps its connection too
+
+            def handle_any(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(n) if n > 0 else None
+                try:
+                    status, headers, data = api.forward(self.command, self.path, self.headers.items(), body)
+                except Exception as e:
+                    status, headers, data = 502, [("Content-Type", "application/json")], json.dumps({"error": "tapnova check: the sandbox did not answer: %s" % str(e)[:200]}).encode()
+                self.send_response(status)
+                for k, v in headers:
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+
+            do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = handle_any
+
+            def log_message(self, *a):
+                pass  # no request is printed
+
+        class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        self.server = Server(("127.0.0.1", API_PORT), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def warm(self, seconds=180):
+        """Waits until the sandbox's API runs: a sleeping sandbox starts on the first call and answers 502 until its API is up."""
+        end = time.time() + seconds
+        while True:
+            try:
+                status, _, data = self.forward("GET", "/api/", [], None)
+                why = data[:160].decode("utf-8", "replace")
+                if why.startswith("error code:"):  # Cloudflare's own refusal, not the API's answer: waiting does not help
+                    return "the sandbox's address refused the check (%d %s)" % (status, why.strip())
+                if status not in (502, 503, 504):
+                    return ""
+            except Exception as e:
+                why = str(e)[:160]
+            if time.time() > end:
+                return "the project's API did not start in its sandbox within %d s: %s" % (seconds, why)
+            time.sleep(3)
+
+    def stop(self):
+        if self.server:
+            self.server.shutdown()
+            self.server.server_close()
+        with self.lock:
+            for c in self.pool:
+                c.close()
+            self.pool = []
+
+
+def start_sandbox_api(work):
+    """The API the app calls, on this Mac; (api, "") when it answers, (None, why) when not."""
+    link = work.get("sandbox_link") or ""
+    if not link:
+        return None, "Tapnova could not give this run a link to the project's sandbox"
+    try:
+        api = SandboxAPI(link)
+        api.start()
+    except Exception as e:
+        return None, "the project's API could not be served on the Mac: " + str(e)[:200]
+    why = api.warm()
+    if why:
+        api.stop()
+        return None, why
+    log("the project's API answers on 127.0.0.1:%d (forwarded to its sandbox)" % API_PORT)
+    return api, ""
+
+
 # ---- the run ----
 
 class Frames:
@@ -549,7 +772,28 @@ def write(rel, data):
         f.write(data)
 
 
-def run_device(dev, app, bundle, scenarios, frames, videos):
+TYPING_LIMIT = "the text could not be typed on the simulator's keyboard"
+API_LIMIT = "the app calls its API in the project's sandbox (127.0.0.1:3001), which could not be served on the Mac for this run"
+
+
+def device_limit(out, api_missing):
+    """Why Tapnova could not check this device, when its failures come from a limit of the check and not from the app.
+    api_missing: the app needs its sandbox's API and the run could not serve it ("" when it was served or not needed)."""
+    if out["passed"] or out.get("problem"):
+        return ""
+    failed = [st for sc in out["scenarios"] for st in sc["steps"] if not st["ok"]]
+    typing = [st for st in failed if st["detail"].startswith(TYPING_LIMIT)]
+    reasons = []
+    if api_missing:
+        reasons.append(API_LIMIT + ": " + api_missing)  # any step may need the API: none can be told apart from a bug here
+    elif len(typing) < len(failed):
+        return ""  # a failure the limits do not explain: the app's, said as such
+    if typing:
+        reasons.append("text was not typed into a field on the simulator")
+    return "; ".join(reasons)
+
+
+def run_device(dev, app, bundle, scenarios, frames, videos, api_missing=""):
     out = {"key": dev["key"], "label": dev["label"], "passed": False, "scenarios": []}
     film = None
     sim = pick_simulator(dev["simulator"])
@@ -603,6 +847,9 @@ def run_device(dev, app, bundle, scenarios, frames, videos):
             out["scenarios"].append({"name": sc["name"], "passed": passed, "steps": steps})
             all_ok = all_ok and passed
         out["passed"] = all_ok
+        limit = device_limit(out, api_missing)
+        if limit:
+            out["limit"] = limit
         return out, False
     finally:
         if film and film.send():
@@ -659,11 +906,20 @@ def run_app(work, frames, result):
     rc, out = sh(["brew", "install", "cameroncooke/axe/axe"], timeout=600)
     if rc != 0:
         raise Fault("the screen reader could not be installed on the machine: " + out[-300:], platform=True)
+    api, api_missing = None, ""
+    if work.get("sandbox_api"):
+        api, api_missing = start_sandbox_api(work)
+        if api_missing:
+            log("the project's API is not served:", api_missing)
     ours = 0
-    for dev in work["devices"]:
-        d, platform_fault = run_device(dev, app, bundle, work["scenarios"], frames, result["videos"])
-        ours += platform_fault
-        result["devices"].append(d)
+    try:
+        for dev in work["devices"]:
+            d, platform_fault = run_device(dev, app, bundle, work["scenarios"], frames, result["videos"], api_missing)
+            ours += platform_fault
+            result["devices"].append(d)
+    finally:
+        if api:
+            api.stop()
     if ours and ours == len(result["devices"]):
         raise Fault(result["devices"][0].get("problem", "the simulators did not start"), platform=True)
 
